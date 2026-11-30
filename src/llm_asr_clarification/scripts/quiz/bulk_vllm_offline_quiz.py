@@ -12,7 +12,14 @@ This script guarantees 100% deterministic outputs across runs by addressing mult
 3. Random Seeds:
    `seed=47` is strictly enforced in both the LLM engine initialization and the SamplingParams.
 
-Note: By keeping `max_num_seqs=1`, we safely retain fast optimizations like CUDA graphs and Prefix Caching because they execute deterministically on a batch size of 1.
+Note: By keeping `max_num_seqs=1`, we safely retain fast optimizations like CUDA graphs and chunked prefill because they execute deterministically on a batch size of 1. Prefix caching is the exception (below).
+
+Prefix caching is OFF by default (since 2026-11-30). With it on, the same transcript gets different answers
+depending on the other prompts in the job: how much of a prompt is reused from the cache, and so where chunked
+prefill splits the rest, depends on what ran before it. run_quiz_repro_test.sh showed this (rf50 vs rf50rep:
+167 of 360 answers the same) and that turning caching off fixes it (360 of 360 the same, across runs and groups).
+Answering is about 3x slower without it. --prefix-caching turns it back on, but results then can't be compared
+across jobs.
 """
 
 import os
@@ -66,6 +73,7 @@ def run(args_list=None):
     parser.add_argument("--transcript-base", type=str, default="custom_transcript_gt_segments", help="Transcript the clarified files were built from (start of their file names)")
     parser.add_argument("--num-lines", nargs="+", default=["10", "20", "30", "40", "50"], help="Clarification sizes (N) to quiz")
     parser.add_argument("--diversity-weights", nargs="+", type=float, default=[0.0], help="Diversity weights (w) given to pipelinev4 --diversity-weight. 0 means no diversity suffix")
+    parser.add_argument("--prefix-caching", action="store_true", default=False, help="Turn on vLLM prefix caching (about 3x faster answering). Off by default: with it on, a transcript's answers depend on the other prompts in the job, so scores can't be compared across jobs")
 
     args, _ = parser.parse_known_args(args_list)
 
@@ -178,14 +186,15 @@ def run(args_list=None):
     if all_answer_messages:
         logger.info(f"Loading LLM for Answering ({args.answering_model})...")
         # Deterministic config: process one prompt at a time to eliminate batch-level non-determinism
-        # We allow prefix caching, chunked prefill, and CUDA graphs (enforce_eager=False) for speed, 
-        # as they are perfectly deterministic when batch size is strictly 1.
+        # Chunked prefill and CUDA graphs (enforce_eager=False) stay on for speed. Prefix caching is on
+        # only with --prefix-caching (see the note at the top of this file).
         llm = LLM(
             model=args.answering_model,
             max_model_len=args.max_model_len,
             tensor_parallel_size=args.tensor_parallel_size,
             seed=47,
-            max_num_seqs=1
+            max_num_seqs=1,
+            enable_prefix_caching=args.prefix_caching
         )
         
         sampling_params = SamplingParams(
@@ -310,14 +319,15 @@ def run(args_list=None):
     if all_score_messages:
         logger.info(f"Loading LLM for Scoring ({args.scoring_model})...")
         # Deterministic config: process one prompt at a time to eliminate batch-level non-determinism
-        # We allow prefix caching, chunked prefill, and CUDA graphs (enforce_eager=False) for speed, 
-        # as they are perfectly deterministic when batch size is strictly 1.
+        # Chunked prefill and CUDA graphs (enforce_eager=False) stay on for speed. Prefix caching is on
+        # only with --prefix-caching (see the note at the top of this file).
         llm = LLM(
             model=args.scoring_model,
             max_model_len=args.max_model_len,
             tensor_parallel_size=args.tensor_parallel_size,
             seed=47,
-            max_num_seqs=1
+            max_num_seqs=1,
+            enable_prefix_caching=args.prefix_caching
         )
         
         sampling_params = SamplingParams(
